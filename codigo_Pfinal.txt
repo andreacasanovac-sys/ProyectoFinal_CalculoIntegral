@@ -1,0 +1,193 @@
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// Pines de hardware
+const int PIN_SENSOR = 2;     // Señal del sensor YF-S201
+const int PIN_LED_VERDE = 4;  // LED estado reposo
+const int PIN_LED_ROJO = 5;   // LED flujo activo / alerta
+const int PIN_BUZZER = 6;     // Buzzer
+
+// Parámetros de calibración y detección
+const float FACTOR_CALIBRACION = 7.5;      // Constante YF-S201 (pulsos/s por L/min)
+const float UMBRAL_GOTEO = 1.0;            // <= 1.0 L/min detecta fuga de tubería al instante
+const unsigned long TIEMPO_ALERTA = 20000; // 20000 ms (20 s) permitidos para uso normal
+
+// Variables de tiempo e interrupción
+volatile unsigned int pulsos = 0;
+unsigned long tiempoAnterior = 0;
+const unsigned long INTERVALO = 1000;      // Muestreo cada 1 segundo (dt = 1 s)
+
+unsigned long inicioFlujo = 0;
+bool flujoActivo = false;
+bool estadoBuzzer = false;
+
+// Variables hidráulicas y Sumas de Riemann
+float caudalActual = 0.0;
+float volumenFugaSeg = 0.0;    // Litros fugados en este segundo
+float volumenNormalSeg = 0.0;  // Litros de uso normal en este segundo
+float volumenFugaAcum = 0.0;   // Suma de Riemann acumulada solo de fugas (L)
+float volumenNormalAcum = 0.0; // Suma de Riemann acumulada solo de uso normal (L)
+float volumenTotal = 0.0;      // Suma de Riemann acumulada total (fugas + uso normal)
+
+String estadoTexto = "Reposo";
+String etiquetaLCD = "[OK]  ";
+
+void contarPulsos() {
+  pulsos++;
+}
+
+void setup() {
+  Serial.begin(9600);
+
+  pinMode(PIN_SENSOR, INPUT_PULLUP);
+  pinMode(PIN_LED_VERDE, OUTPUT);
+  pinMode(PIN_LED_ROJO, OUTPUT);
+  pinMode(PIN_BUZZER, OUTPUT);
+
+  digitalWrite(PIN_LED_VERDE, HIGH);
+  digitalWrite(PIN_LED_ROJO, LOW);
+  noTone(PIN_BUZZER);
+
+  attachInterrupt(digitalPinToInterrupt(PIN_SENSOR), contarPulsos, RISING);
+
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print("Monitor Hidrico");
+  lcd.setCursor(0, 1);
+  lcd.print("Iniciando...");
+  delay(1500);
+  lcd.clear();
+
+  Serial.println("CLEARDATA");
+  Serial.println("LABEL,Tiempo,Caudal_L_min,Estado,Vol_Fuga_Seg_L,Vol_Normal_Seg_L,Vol_Fuga_Acum_L,Vol_Total_L");
+
+  // Etiquetas de la tabla resumen en columnas L y M (Excel)
+  Serial.println("CELL,SET,L1,Categoria");
+  Serial.println("CELL,SET,M1,Volumen(L)");
+  Serial.println("CELL,SET,L2,Volumen Fuga");
+  Serial.println("CELL,SET,L3,Volumen Uso Normal");
+}
+
+void loop() {
+  unsigned long tiempoActual = millis();
+
+  if (tiempoActual - tiempoAnterior >= INTERVALO) {
+    tiempoAnterior = tiempoActual;
+    unsigned long segundosTranscurridos = tiempoActual / 1000;
+
+    // 1. Lectura segura de pulsos en el último segundo
+    noInterrupts();
+    unsigned int pulsosEnEsteSegundo = pulsos;
+    pulsos = 0;
+    interrupts();
+
+    // 2. Conversión de frecuencia (Hz) a caudal (L/min)
+    caudalActual = pulsosEnEsteSegundo / FACTOR_CALIBRACION;
+
+    // 3. Diferencial de volumen en este segundo: dV = (Q / 60) * dt
+    float volumenEnEsteSegundo = (caudalActual / 60.0) * 1.0;
+
+    // 4. Clasificación de estado, LEDs y asignación por segundo
+    if (pulsosEnEsteSegundo == 0) {
+      digitalWrite(PIN_LED_VERDE, HIGH);
+      digitalWrite(PIN_LED_ROJO, LOW);
+      noTone(PIN_BUZZER);
+
+      flujoActivo = false;
+      estadoBuzzer = false;
+      inicioFlujo = 0;
+      volumenFugaSeg = 0.0;
+      volumenNormalSeg = 0.0;
+      estadoTexto = "Reposo";
+      etiquetaLCD = "[OK]  ";
+    } else {
+      digitalWrite(PIN_LED_VERDE, LOW);
+      digitalWrite(PIN_LED_ROJO, HIGH);
+
+      if (!flujoActivo) {
+        flujoActivo = true;
+        inicioFlujo = tiempoActual;
+      }
+
+      unsigned long duracionFlujo = tiempoActual - inicioFlujo;
+
+      if (caudalActual <= UMBRAL_GOTEO || duracionFlujo >= TIEMPO_ALERTA) {
+        estadoBuzzer = !estadoBuzzer;
+        if (estadoBuzzer) {
+          tone(PIN_BUZZER, 1000);
+        } else {
+          noTone(PIN_BUZZER);
+        }
+
+        if (caudalActual <= UMBRAL_GOTEO) {
+          estadoTexto = "Fuga_Tuberia";
+        } else {
+          estadoTexto = "Fuga_Llave";
+        }
+        etiquetaLCD = "[FUGA]";
+
+        volumenFugaSeg = volumenEnEsteSegundo;
+        volumenNormalSeg = 0.0;
+      } else {
+        estadoBuzzer = false;
+        noTone(PIN_BUZZER);
+
+        estadoTexto = "Uso_Normal";
+        etiquetaLCD = "[USO] ";
+
+        volumenNormalSeg = volumenEnEsteSegundo;
+        volumenFugaSeg = 0.0;
+      }
+    }
+
+    // 5. Sumas de Riemann acumuladas (fugas, uso normal y total general)
+    volumenFugaAcum += volumenFugaSeg;
+    volumenNormalAcum += volumenNormalSeg;
+    volumenTotal += volumenFugaSeg + volumenNormalSeg;
+
+    // 6. Actualización de pantalla LCD 16x2
+    lcd.setCursor(0, 0);
+    lcd.print(etiquetaLCD);
+    lcd.print(" Q:");
+    lcd.print(caudalActual, 1);
+    lcd.print("L/m   ");
+
+    lcd.setCursor(0, 1);
+    if ((segundosTranscurridos % 4) < 2) {
+      lcd.print("FS:");
+      lcd.print(volumenFugaSeg, 2);
+      lcd.print(" NS:");
+      lcd.print(volumenNormalSeg, 2);
+      lcd.print(" ");
+    } else {
+      lcd.print("F:");
+      lcd.print(volumenFugaAcum, 2);
+      lcd.print(" T:");
+      lcd.print(volumenTotal, 2);
+      lcd.print("L ");
+    }
+
+    // 7. Envío de las 7 columnas a Excel (PLX-DAQ)
+    Serial.print("DATA,TIME,");
+    Serial.print(caudalActual, 2);
+    Serial.print(",");
+    Serial.print(estadoTexto);
+    Serial.print(",");
+    Serial.print(volumenFugaSeg, 4);
+    Serial.print(",");
+    Serial.print(volumenNormalSeg, 4);
+    Serial.print(",");
+    Serial.print(volumenFugaAcum, 4);
+    Serial.print(",");
+    Serial.println(volumenTotal, 4);
+
+    // 8. Actualización de volúmenes acumulados en celdas M2 y M3
+    Serial.print("CELL,SET,M2,");
+    Serial.println(volumenFugaAcum, 4);
+    Serial.print("CELL,SET,M3,");
+    Serial.println(volumenNormalAcum, 4);
+  }
+}
